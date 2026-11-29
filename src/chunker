@@ -1,0 +1,118 @@
+/**
+ * Outbound TCP Packet Chunker & Pacer
+ * Splits outgoing socket writes into small randomized segments with optional micro-delays.
+ */
+
+function parseRange(str, defMin, defMax) {
+  const parts = String(str || '').split('-').map(n => parseInt(n.trim(), 10));
+  if (parts.length === 2 && !Number.isNaN(parts[0]) && !Number.isNaN(parts[1])) {
+    const lo = Math.max(1, Math.min(parts[0], parts[1]));
+    const hi = Math.max(lo, Math.max(parts[0], parts[1]));
+    return [lo, hi];
+  }
+  if (parts.length === 1 && !Number.isNaN(parts[0]) && parts[0] > 0) {
+    return [parts[0], parts[0]];
+  }
+  return [defMin, defMax];
+}
+
+function randInt(min, max) {
+  if (max <= min) return min;
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+class ChunkedSocketWriter {
+  constructor(socket, getSettings) {
+    this.socket = socket;
+    this.getSettings = getSettings;
+    this.queue = [];
+    this.flushing = false;
+    this.firstPacketDone = false;
+  }
+
+  write(data) {
+    if (!data || !data.length || !this.socket || this.socket.destroyed) return;
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    const s = this.getSettings();
+
+    const enabled = s.out_chunk_enabled === '1';
+    const mode = s.out_chunk_mode || 'all'; // 'all' | 'handshake'
+
+    if (!enabled || (mode === 'handshake' && this.firstPacketDone)) {
+      if (!this.flushing && this.queue.length === 0) {
+        if (!this.socket.destroyed) this.socket.write(buf);
+      } else {
+        this.queue.push({ buf, delay: 0 });
+        this._drain();
+      }
+      return;
+    }
+
+    const isFirst = !this.firstPacketDone;
+    this.firstPacketDone = true;
+
+    const sizeRange = isFirst
+      ? parseRange(s.out_chunk_size, 16, 64)
+      : parseRange(s.out_stream_size, 128, 512);
+    const delayRange = parseRange(s.out_chunk_delay, 2, 12);
+
+    let offset = 0;
+    while (offset < buf.length) {
+      const step = randInt(sizeRange[0], sizeRange[1]);
+      const slice = buf.subarray(offset, Math.min(buf.length, offset + step));
+      const delay = offset === 0 ? 0 : randInt(delayRange[0], delayRange[1]);
+      this.queue.push({ buf: slice, delay });
+      offset += slice.length;
+    }
+
+    this._drain();
+  }
+
+  _drain() {
+    if (this.flushing) return;
+    this.flushing = true;
+
+    const next = () => {
+      if (!this.socket || this.socket.destroyed) {
+        this.queue.length = 0;
+        this.flushing = false;
+        return;
+      }
+      if (this.queue.length === 0) {
+        this.flushing = false;
+        return;
+      }
+      const item = this.queue.shift();
+      const sendNow = () => {
+        if (!this.socket || this.socket.destroyed) {
+          this.queue.length = 0;
+          this.flushing = false;
+          return;
+        }
+        try {
+          this.socket.write(item.buf);
+        } catch {
+          this.queue.length = 0;
+          this.flushing = false;
+          return;
+        }
+        setImmediate(next);
+      };
+
+      if (item.delay > 0) {
+        setTimeout(sendNow, item.delay);
+      } else {
+        sendNow();
+      }
+    };
+
+    next();
+  }
+
+  clear() {
+    this.queue.length = 0;
+    this.flushing = false;
+  }
+}
+
+module.exports = { ChunkedSocketWriter };
